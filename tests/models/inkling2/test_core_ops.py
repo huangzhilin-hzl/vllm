@@ -702,15 +702,22 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
     "shape",
     [
         (2304, 6552, 1024),
+        (2304, 3276, 512),
         (2304, 819, 128),
         (4608, 13104, 1024),
         (136, 131, 40),
     ],
 )
 def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
-    """Blackwell fused QKV3 covers low-M, split-K, TMA mid-M, arbitrary hidden
-    sizes, unaligned TP splits, padded strides, and CUDA graph replay."""
-    from vllm.models.inkling2.nvidia.ops.linear import qkv_linear, use_qkv_linear
+    """Blackwell fused QKV3 covers low-M (`BN=16/32/64`, `BK=128/256`), TMA
+    mid-M, arbitrary hidden sizes, unaligned TP splits, padded strides, and
+    CUDA graph replay."""
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import (
+        _segment_tiles,
+        qkv_linear,
+        use_qkv_linear,
+    )
+    from vllm.utils.platform_utils import num_compute_units
 
     torch.manual_seed(0)
     k, q_side, kv_size = shape
@@ -722,7 +729,10 @@ def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
     x_k = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
     x_v = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
     weight = (torch.randn(n, k + 8, device=DEVICE) * 0.02).bfloat16()[:, :k]
-    assert use_qkv_linear(x_q, x_k, x_v, weight, q_side, k_end)
+    narrow_m1 = tokens == 1 and sum(_segment_tiles(q_side, k_end, n, 64)) < (
+        num_compute_units(x_q.get_device()) // 2
+    )
+    assert use_qkv_linear(x_q, x_k, x_v, weight, q_side, k_end) == (not narrow_m1)
 
     def check(out: torch.Tensor) -> None:
         ref_q = F.linear(x_q.float(), weight[:q_side].float()).bfloat16()
@@ -749,11 +759,81 @@ def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
     not current_platform.is_device_capability_family(100),
     reason="Blackwell SM100/SM103 only",
 )
+@pytest.mark.parametrize(
+    ("tokens", "shape"),
+    [(8, (2304, 819, 128)), (64, (2304, 6552, 1024))],
+)
+def test_sm100_qkv_linear_dual_graph_concurrent_replay(tokens, shape):
+    """Two independent graphs captured on the same stream must produce exact
+    results when replayed concurrently on separate streams."""
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import qkv_linear
+
+    torch.manual_seed(0)
+    k, q_side, kv_size = shape
+    total = q_side + 2 * kv_size
+    n = total + (-total % 8)
+    k_end = q_side + kv_size
+
+    def make_inputs(seed: int):
+        g = torch.Generator(device=DEVICE).manual_seed(seed)
+        return (
+            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
+            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
+            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
+            (torch.randn(n, k, device=DEVICE, generator=g) * 0.02).bfloat16(),
+        )
+
+    a = make_inputs(1)
+    b = make_inputs(2)
+    # Warm up before capture on the shared capture stream.
+    cap_stream = torch.cuda.Stream(device=DEVICE)
+    with torch.cuda.stream(cap_stream):
+        qkv_linear(a[0], a[1], a[2], a[3], q_side, k_end)
+        qkv_linear(b[0], b[1], b[2], b[3], q_side, k_end)
+    cap_stream.synchronize()
+
+    g1, g2 = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1, stream=cap_stream):
+        out1 = qkv_linear(a[0], a[1], a[2], a[3], q_side, k_end)
+    with torch.cuda.graph(g2, stream=cap_stream):
+        out2 = qkv_linear(b[0], b[1], b[2], b[3], q_side, k_end)
+
+    s1, s2 = torch.cuda.Stream(device=DEVICE), torch.cuda.Stream(device=DEVICE)
+    for step in range(4):
+        na = make_inputs(10 + 2 * step)
+        nb = make_inputs(11 + 2 * step)
+        for dst, src in zip(a[:3], na[:3]):
+            dst.copy_(src)
+        for dst, src in zip(b[:3], nb[:3]):
+            dst.copy_(src)
+        torch.accelerator.synchronize()
+        with torch.cuda.stream(s1):
+            g1.replay()
+        with torch.cuda.stream(s2):
+            g2.replay()
+        s1.synchronize()
+        s2.synchronize()
+        for out, (xq, xk, xv, w) in ((out1, a), (out2, b)):
+            ref_q = F.linear(xq.float(), w[:q_side].float()).bfloat16()
+            ref_k = F.linear(xk.float(), w[q_side:k_end].float()).bfloat16()
+            ref_v = F.linear(xv.float(), w[k_end:].float()).bfloat16()
+            torch.testing.assert_close(out[:, :q_side], ref_q, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                out[:, q_side:k_end], ref_k, atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(out[:, k_end:], ref_v, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Blackwell SM100/SM103 only",
+)
 def test_sm100_qkv_linear_guards(monkeypatch):
-    """Enforce the M <= 128 cap, 16-byte TMA alignment, K alignment, and
-    batch-invariant fallback."""
+    """Enforce the M <= 128 cap, narrow-shard M == 1 fallback, device-aware
+    dispatch, 16-byte TMA alignment, K alignment, and batch-invariant fallback."""
     import vllm.envs as envs
-    from vllm.models.inkling2.nvidia.ops.linear import use_qkv_linear
+    import vllm.models.inkling2.nvidia.ops.qkv_sm100 as qkv_mod
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import use_qkv_linear
 
     k, q_side, kv_size = 256, 300, 64
     k_end = q_side + kv_size
@@ -763,6 +843,26 @@ def test_sm100_qkv_linear_guards(monkeypatch):
     xv = torch.randn(16, k, device=DEVICE).bfloat16()
     w = torch.randn(n, k, device=DEVICE).bfloat16()
     assert use_qkv_linear(xq, xk, xv, w, q_side, k_end)
+
+    # Narrow shard at M <= 2 falls back to CuTe-DSL GEMV; wide shard uses fused.
+    assert not use_qkv_linear(xq[:1], xk[:1], xv[:1], w, q_side, k_end)
+    assert not use_qkv_linear(xq[:2], xk[:2], xv[:2], w, q_side, k_end)
+    wide_q, wide_kv = 6552, 1024
+    wide_end = wide_q + wide_kv
+    wide_w = torch.randn(wide_q + 2 * wide_kv, k, device=DEVICE).bfloat16()
+    assert use_qkv_linear(xq[:1], xk[:1], xv[:1], wide_w, wide_q, wide_end)
+
+    # Dispatch queries the input tensor's device rather than defaulting to 0.
+    queried_devices: list[int] = []
+
+    def fake_use_sm100(device_id: int = 0) -> bool:
+        queried_devices.append(device_id)
+        return False
+
+    monkeypatch.setattr(qkv_mod, "use_sm100_kernels", fake_use_sm100)
+    assert not use_qkv_linear(xq, xk, xv, w, q_side, k_end)
+    assert queried_devices == [xq.get_device()]
+    monkeypatch.undo()
 
     # M > 128 must fall back to cuBLAS.
     big = torch.randn(129, k, device=DEVICE).bfloat16()
@@ -807,7 +907,7 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
     from vllm.models.inkling2.configs import Inkling2ModelConfig
     from vllm.models.inkling2.nvidia.attention import Inkling2Attention
     from vllm.models.inkling2.nvidia.lora import Inkling2QKVRWithLoRA
-    from vllm.models.inkling2.nvidia.ops.linear import use_qkv_linear
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import use_qkv_linear
     from vllm.models.inkling2.nvidia.sconv import InklingConvState
 
     torch.manual_seed(0)

@@ -59,8 +59,9 @@ from .ops.attention import (
     rel_decode_attention,
 )
 from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
-from .ops.linear import linear, qkv_linear, use_qkv_linear
+from .ops.linear import linear
 from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
+from .ops.qkv_sm100 import qkv_linear, use_qkv_linear
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
