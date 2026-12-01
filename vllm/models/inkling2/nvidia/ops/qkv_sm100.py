@@ -6,7 +6,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.triton_utils import tl, triton
-from vllm.utils.flashinfer import is_flashinfer_autotuning
 from vllm.utils.platform_utils import num_compute_units
 
 from . import use_sm100_kernels
@@ -158,7 +157,7 @@ def use_qkv_linear(
     v_start: int,
 ) -> bool:
     """Whether Blackwell fused separate-input QKV serves these operands."""
-    if envs.VLLM_BATCH_INVARIANT or is_flashinfer_autotuning():
+    if not use_sm100_kernels() or envs.VLLM_BATCH_INVARIANT:
         return False
     if not (
         x_q.is_cuda
@@ -170,9 +169,6 @@ def use_qkv_linear(
         and x_q.dtype == x_k.dtype == x_v.dtype == weight.dtype == torch.bfloat16
     ):
         return False
-    device_id = x_q.get_device()
-    if not use_sm100_kernels(device_id):
-        return False
     m, k = x_q.shape
     n = weight.shape[0]
     if not (0 < m <= QKV_MAX_TOKENS and k >= 16 and k % 8 == 0):
@@ -183,7 +179,7 @@ def use_qkv_linear(
     # K across SMs and stays faster than a split-free fused launch.
     if m <= 2:
         n_tiles_64 = sum(_segment_tiles(k_start, v_start, n, 64))
-        num_sms = num_compute_units(device_id)
+        num_sms = num_compute_units()
         if (m == 1 and n_tiles_64 < num_sms // 2) or (
             m == 2 and n_tiles_64 < num_sms // 4
         ):
@@ -215,7 +211,7 @@ def qkv_linear(
     n = weight.shape[0]
     assert 0 < m <= QKV_MAX_TOKENS and 0 < k_start < v_start < n
     out = torch.empty((m, n), dtype=x_q.dtype, device=x_q.device)
-    num_sms = num_compute_units(x_q.get_device())
+    num_sms = num_compute_units()
     n_tiles_64 = sum(_segment_tiles(k_start, v_start, n, 64))
 
     if m <= _LOW_M_MAX_TOKENS:

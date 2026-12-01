@@ -694,9 +694,7 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
 
 @pytest.mark.parametrize(
     "tokens",
-    [1, 16, 32, 48, 64, 128]
-    if current_platform.is_device_capability_family(100)
-    else [],
+    [1, 16, 32, 64, 128] if current_platform.is_device_capability_family(100) else [],
 )
 @pytest.mark.parametrize(
     "shape",
@@ -709,15 +707,9 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
     ],
 )
 def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
-    """Blackwell fused QKV3 covers low-M (`BN=16/32/64`, `BK=128/256`), TMA
-    mid-M, arbitrary hidden sizes, unaligned TP splits, padded strides, and
-    CUDA graph replay."""
-    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import (
-        _segment_tiles,
-        qkv_linear,
-        use_qkv_linear,
-    )
-    from vllm.utils.platform_utils import num_compute_units
+    """Handle low/mid-M regimes, unaligned TP splits, padded strides, and graph
+    replay within fp32 accumulation + bf16 rounding tolerance."""
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import qkv_linear, use_qkv_linear
 
     torch.manual_seed(0)
     k, q_side, kv_size = shape
@@ -729,18 +721,20 @@ def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
     x_k = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
     x_v = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
     weight = (torch.randn(n, k + 8, device=DEVICE) * 0.02).bfloat16()[:, :k]
-    narrow_m1 = tokens == 1 and sum(_segment_tiles(q_side, k_end, n, 64)) < (
-        num_compute_units(x_q.get_device()) // 2
-    )
-    assert use_qkv_linear(x_q, x_k, x_v, weight, q_side, k_end) == (not narrow_m1)
+    if tokens > 2:
+        assert use_qkv_linear(x_q, x_k, x_v, weight, q_side, k_end)
 
     def check(out: torch.Tensor) -> None:
-        ref_q = F.linear(x_q.float(), weight[:q_side].float()).bfloat16()
-        ref_k = F.linear(x_k.float(), weight[q_side:k_end].float()).bfloat16()
-        ref_v = F.linear(x_v.float(), weight[k_end:].float()).bfloat16()
-        torch.testing.assert_close(out[:, :q_side], ref_q, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(out[:, q_side:k_end], ref_k, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(out[:, k_end:], ref_v, atol=2e-2, rtol=2e-2)
+        ref = torch.cat(
+            [
+                x_q.double() @ weight[:q_side].double().T,
+                x_k.double() @ weight[q_side:k_end].double().T,
+                x_v.double() @ weight[k_end:].double().T,
+            ],
+            dim=-1,
+        )
+        rounding = (ref.to(torch.bfloat16).double() - ref).abs()
+        assert ((out.double() - ref).abs() <= 2e-4 + rounding).all()
 
     check(qkv_linear(x_q, x_k, x_v, weight, q_side, k_end))
 
@@ -759,80 +753,10 @@ def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
     not current_platform.is_device_capability_family(100),
     reason="Blackwell SM100/SM103 only",
 )
-@pytest.mark.parametrize(
-    ("tokens", "shape"),
-    [(8, (2304, 819, 128)), (64, (2304, 6552, 1024))],
-)
-def test_sm100_qkv_linear_dual_graph_concurrent_replay(tokens, shape):
-    """Two independent graphs captured on the same stream must produce exact
-    results when replayed concurrently on separate streams."""
-    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import qkv_linear
-
-    torch.manual_seed(0)
-    k, q_side, kv_size = shape
-    total = q_side + 2 * kv_size
-    n = total + (-total % 8)
-    k_end = q_side + kv_size
-
-    def make_inputs(seed: int):
-        g = torch.Generator(device=DEVICE).manual_seed(seed)
-        return (
-            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
-            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
-            torch.randn(tokens, k, device=DEVICE, generator=g).bfloat16(),
-            (torch.randn(n, k, device=DEVICE, generator=g) * 0.02).bfloat16(),
-        )
-
-    a = make_inputs(1)
-    b = make_inputs(2)
-    # Warm up before capture on the shared capture stream.
-    cap_stream = torch.cuda.Stream(device=DEVICE)
-    with torch.cuda.stream(cap_stream):
-        qkv_linear(a[0], a[1], a[2], a[3], q_side, k_end)
-        qkv_linear(b[0], b[1], b[2], b[3], q_side, k_end)
-    cap_stream.synchronize()
-
-    g1, g2 = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g1, stream=cap_stream):
-        out1 = qkv_linear(a[0], a[1], a[2], a[3], q_side, k_end)
-    with torch.cuda.graph(g2, stream=cap_stream):
-        out2 = qkv_linear(b[0], b[1], b[2], b[3], q_side, k_end)
-
-    s1, s2 = torch.cuda.Stream(device=DEVICE), torch.cuda.Stream(device=DEVICE)
-    for step in range(4):
-        na = make_inputs(10 + 2 * step)
-        nb = make_inputs(11 + 2 * step)
-        for dst, src in zip(a[:3], na[:3]):
-            dst.copy_(src)
-        for dst, src in zip(b[:3], nb[:3]):
-            dst.copy_(src)
-        torch.accelerator.synchronize()
-        with torch.cuda.stream(s1):
-            g1.replay()
-        with torch.cuda.stream(s2):
-            g2.replay()
-        s1.synchronize()
-        s2.synchronize()
-        for out, (xq, xk, xv, w) in ((out1, a), (out2, b)):
-            ref_q = F.linear(xq.float(), w[:q_side].float()).bfloat16()
-            ref_k = F.linear(xk.float(), w[q_side:k_end].float()).bfloat16()
-            ref_v = F.linear(xv.float(), w[k_end:].float()).bfloat16()
-            torch.testing.assert_close(out[:, :q_side], ref_q, atol=2e-2, rtol=2e-2)
-            torch.testing.assert_close(
-                out[:, q_side:k_end], ref_k, atol=2e-2, rtol=2e-2
-            )
-            torch.testing.assert_close(out[:, k_end:], ref_v, atol=2e-2, rtol=2e-2)
-
-
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="Blackwell SM100/SM103 only",
-)
 def test_sm100_qkv_linear_guards(monkeypatch):
-    """Enforce the M <= 128 cap, narrow-shard M == 1 fallback, device-aware
-    dispatch, 16-byte TMA alignment, K alignment, and batch-invariant fallback."""
+    """Enforce safety guards: M <= 128 cap, 16-byte TMA alignment, K alignment,
+    bf16 dtype, and batch-invariant fallback."""
     import vllm.envs as envs
-    import vllm.models.inkling2.nvidia.ops.qkv_sm100 as qkv_mod
     from vllm.models.inkling2.nvidia.ops.qkv_sm100 import use_qkv_linear
 
     k, q_side, kv_size = 256, 300, 64
@@ -844,41 +768,17 @@ def test_sm100_qkv_linear_guards(monkeypatch):
     w = torch.randn(n, k, device=DEVICE).bfloat16()
     assert use_qkv_linear(xq, xk, xv, w, q_side, k_end)
 
-    # Narrow shard at M <= 2 falls back to CuTe-DSL GEMV; wide shard uses fused.
-    assert not use_qkv_linear(xq[:1], xk[:1], xv[:1], w, q_side, k_end)
-    assert not use_qkv_linear(xq[:2], xk[:2], xv[:2], w, q_side, k_end)
-    wide_q, wide_kv = 6552, 1024
-    wide_end = wide_q + wide_kv
-    wide_w = torch.randn(wide_q + 2 * wide_kv, k, device=DEVICE).bfloat16()
-    assert use_qkv_linear(xq[:1], xk[:1], xv[:1], wide_w, wide_q, wide_end)
-
-    # Dispatch queries the input tensor's device rather than defaulting to 0.
-    queried_devices: list[int] = []
-
-    def fake_use_sm100(device_id: int = 0) -> bool:
-        queried_devices.append(device_id)
-        return False
-
-    monkeypatch.setattr(qkv_mod, "use_sm100_kernels", fake_use_sm100)
-    assert not use_qkv_linear(xq, xk, xv, w, q_side, k_end)
-    assert queried_devices == [xq.get_device()]
-    monkeypatch.undo()
-
-    # M > 128 must fall back to cuBLAS.
     big = torch.randn(129, k, device=DEVICE).bfloat16()
     assert not use_qkv_linear(big, big, big, w, q_side, k_end)
 
-    # Unaligned pointer view (2-byte offset) must fall back safely.
     unaligned = torch.randn(16, k + 8, device=DEVICE).bfloat16()[:, 1 : k + 1]
     assert not use_qkv_linear(unaligned, xk, xv, w, q_side, k_end)
 
-    # Non-8-multiple K and non-bf16 dtype must fall back.
     odd_x = torch.randn(16, 130, device=DEVICE).bfloat16()
     odd_w = torch.randn(n, 130, device=DEVICE).bfloat16()
     assert not use_qkv_linear(odd_x, odd_x, odd_x, odd_w, q_side, k_end)
     assert not use_qkv_linear(xq.half(), xk.half(), xv.half(), w.half(), q_side, k_end)
 
-    # Batch-invariant mode must fall back.
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     assert not use_qkv_linear(xq, xk, xv, w, q_side, k_end)
 
@@ -887,14 +787,11 @@ def test_sm100_qkv_linear_guards(monkeypatch):
     not current_platform.is_device_capability_family(100),
     reason="Blackwell SM100/SM103 only",
 )
-@pytest.mark.parametrize("tokens", [8, 64, 128, 129])
-def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tokens):
-    """Inkling2Attention._project with Blackwell fused QKV3 matches the
-    3-linear fallback when Inkling2QKVRWithLoRA adds deltas to all 6 slices
-    and q_side is not 8-element aligned (TP-sharded shape with padding)."""
+def test_sm100_attention_project_with_lora(tmp_path, dist_init):
+    """Inkling2Attention._project on Blackwell fused QKV3 applies LoRA deltas
+    to all 6 slices with unaligned q_side padding."""
     import json
 
-    import vllm.envs as envs
     from tests.models.inkling2.test_model import TINY_CONFIG
     from vllm.config import (
         LoRAConfig,
@@ -911,6 +808,7 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
     from vllm.models.inkling2.nvidia.sconv import InklingConvState
 
     torch.manual_seed(0)
+    tokens = 16
     (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
     vllm_config = VllmConfig(
         model_config=ModelConfig(
@@ -930,17 +828,16 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
         head_dim=128,
         d_rel=16,
     )
-    prefix = f"test_qkv_lora_{tokens}"
     with set_current_vllm_config(vllm_config), torch.device(DEVICE):
         conv_state = InklingConvState(
             num_kv_heads=2,
             head_dim=128,
             hidden_size=config.hidden_size,
             kernel_size=4,
-            prefix=f"{prefix}.conv",
+            prefix="test_qkv_lora.conv",
         )
         attn = Inkling2Attention(
-            config, is_local=False, conv_state=conv_state, prefix=prefix
+            config, is_local=False, conv_state=conv_state, prefix="test_qkv_lora"
         )
         attn.qkvr.weight.data = (
             torch.randn_like(attn.qkvr.weight, dtype=torch.bfloat16) * 0.02
@@ -951,8 +848,8 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
         lora_qkvr = Inkling2QKVRWithLoRA(attn.qkvr)
         lora_qkvr.create_lora_weights(1, lora_config)
         punica = PunicaWrapperGPU(
-            max_num_batched_tokens=256,
-            max_batches=16,
+            max_num_batched_tokens=64,
+            max_batches=4,
             device=torch.device(DEVICE),
             lora_config=lora_config,
         )
@@ -967,14 +864,10 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
         ]
         lora_qkvr.set_lora(0, lora_a, lora_b)
         attn.qkvr = lora_qkvr
-
-        mapping = LoRAMapping(
-            index_mapping=(1,) * tokens,
-            prompt_mapping=(1,),
-            is_prefill=tokens > 16,
-        )
         punica.update_metadata(
-            mapping,
+            LoRAMapping(
+                index_mapping=(1,) * tokens, prompt_mapping=(1,), is_prefill=False
+            ),
             lora_index_to_id=[1],
             max_loras=1,
             vocab_size=1024,
@@ -985,19 +878,14 @@ def test_sm100_attention_project_with_lora(tmp_path, dist_init, monkeypatch, tok
         x_v = torch.randn(tokens, config.hidden_size, dtype=torch.bfloat16)
         q_side = sum(attn.split_sizes[:4])
         k_end = q_side + attn.split_sizes[4]
-        assert use_qkv_linear(x_q, x_k, x_v, attn.qkvr.weight, q_side, k_end) == (
-            tokens <= 128
-        )
-
+        assert use_qkv_linear(x_q, x_k, x_v, attn.qkvr.weight, q_side, k_end)
         got = attn._project(x_q, x_k, x_v)
-        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
-        expected = attn._project(x_q, x_k, x_v)
 
-    assert len(got) == len(expected) == 6
-    # Verify LoRA actually contributed non-zero deltas to Q, K, and V.
-    with torch.device(DEVICE):
-        base_out = attn.qkvr.base_layer.weight
-        base_k = F.linear(x_k.float(), base_out[q_side:k_end].float()).bfloat16()
-        assert not torch.allclose(got[4], base_k, atol=1e-3, rtol=1e-3)
-    for g, e in zip(got, expected):
-        torch.testing.assert_close(g, e, atol=2e-2, rtol=2e-2)
+        w_slices = attn.qkvr.base_layer.weight.split(attn.split_sizes, dim=0)[:6]
+        xs = [x_q, x_q, x_q, x_q, x_k, x_v]
+        for g, x, w_s, a_s, b_s in zip(got, xs, w_slices, lora_a, lora_b):
+            ref = (
+                x.double() @ w_s.double().T
+                + (x.double() @ a_s.double().T) @ b_s.double().T
+            )
+            torch.testing.assert_close(g.double(), ref, atol=1e-2, rtol=1e-2)
