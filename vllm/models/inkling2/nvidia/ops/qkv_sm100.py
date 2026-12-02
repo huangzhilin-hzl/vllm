@@ -216,8 +216,8 @@ def qkv_linear(
 
     if m <= _LOW_M_MAX_TOKENS:
         bm = 16 if m <= 16 else 32
-        # Size BN to fill ~1 SM wave without split-K (tuned on SM103): use
-        # BK=128 on multi-wave shapes to preserve occupancy, and BK=256 on
+        # Size BN to fill ~1 SM wave without split-K (validated on SM100/SM103):
+        # use BK=128 on multi-wave shapes to preserve occupancy, and BK=256 on
         # single-wave/narrow shapes to halve K-loop iterations.
         if n_tiles_64 > num_sms:
             bn, target_bk, max_stages = 64, 128, 5
