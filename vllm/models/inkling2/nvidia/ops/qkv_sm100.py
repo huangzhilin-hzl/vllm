@@ -24,7 +24,7 @@ def _segment_tiles(k_start: int, v_start: int, n: int, bn: int) -> tuple[int, in
 
 
 @triton.jit(do_not_specialize=["M", "N", "S1", "S2", "TILES_Q", "TILES_K"])
-def _qkv_tma_w_kernel(
+def _separate_qkv_low_m_kernel(
     XQ,
     XK,
     XV,
@@ -94,7 +94,7 @@ def _qkv_tma_w_kernel(
 
 
 @triton.jit(do_not_specialize=["M", "N", "S1", "S2", "TILES_Q", "TILES_K"])
-def _qkv_tma_kernel(
+def _separate_qkv_tcgen05_kernel(
     XQDesc,
     XKDesc,
     XVDesc,
@@ -234,7 +234,7 @@ def qkv_linear(
         )
         tq, tk, tv = _segment_tiles(k_start, v_start, n, bn)
         num_stages = min(max_stages, max(2, triton.cdiv(k, bk)))
-        _qkv_tma_w_kernel[(tq + tk + tv, triton.cdiv(m, bm))](
+        _separate_qkv_low_m_kernel[(tq + tk + tv, triton.cdiv(m, bm))](
             x_q,
             x_k,
             x_v,
@@ -266,7 +266,7 @@ def qkv_linear(
     num_warps = 8 if bn == 128 else 4
     max_stages = (4 if bm == 64 else 3) if bn == 128 else (5 if bm == 64 else 4)
     num_stages = min(max_stages, max(2, triton.cdiv(k, bk)))
-    _qkv_tma_kernel[(tq + tk + tv, triton.cdiv(m, bm))](
+    _separate_qkv_tcgen05_kernel[(tq + tk + tv, triton.cdiv(m, bm))](
         TensorDescriptor.from_tensor(x_q, [bm, bk]),
         TensorDescriptor.from_tensor(x_k, [bm, bk]),
         TensorDescriptor.from_tensor(x_v, [bm, bk]),
