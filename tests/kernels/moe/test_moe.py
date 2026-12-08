@@ -3094,3 +3094,167 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("m", "k"),
+    [
+        (0, 4096),
+        (1, 4096),
+        (7, 96),
+        (128, 4096),
+        (129, 704),
+        (576, 4096),
+        (1025, 256),
+    ],
+)
+def test_marlin_relu2_mxfp8_activation_emulation_matches_unfused(
+    dtype: torch.dtype, m: int, k: int
+):
+    """Fused Marlin ReLU^2 + MXFP8 emulation matches unfused path bit-for-bit."""
+    from dataclasses import replace
+
+    from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    moe_config = replace(
+        make_dummy_moe_config(
+            hidden_dim=k,
+            intermediate_size=k,
+            in_dtype=dtype,
+            activation=MoEActivation.RELU2_NO_MUL,
+        ),
+        qat_activation_key=kMxfp8Dynamic,
+    )
+    experts = MarlinExperts(
+        moe_config, mxfp4_w4a16_moe_quant_config(w1_scale=None, w2_scale=None)
+    )
+    assert experts.emulate_mxfp8_activations
+
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn((m, k), device="cuda", dtype=dtype, generator=rng) * 3.0
+    if m > 0:
+        # Exercise sign, zero, subnormal, overflow, inf, and NaN corner cases.
+        edge = torch.tensor(
+            [
+                -5.0,
+                -0.0,
+                0.0,
+                1e-7,
+                1e-3,
+                1.5,
+                256.0 if dtype == torch.float16 else 1e20,
+                float("inf"),
+                float("-inf"),
+                float("nan"),
+            ],
+            device="cuda",
+            dtype=dtype,
+        )
+        x[0, : edge.numel()] = edge
+    x_orig = x.clone()
+
+    ref = torch.empty_like(x)
+    apply_moe_activation(MoEActivation.RELU2_NO_MUL, ref, x.clone())
+    mxfp8_e4m3_quant_dequant(ref, out=ref)
+
+    out = torch.empty_like(x)
+    experts.activation(MoEActivation.RELU2_NO_MUL, out, x)
+
+    torch.testing.assert_close(out, ref, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(x, x_orig, rtol=0, atol=0, equal_nan=True)
+
+    if dtype == torch.bfloat16 and (m, k) == (129, 704):
+        # Verify offset contiguous views and CUDA graph capture/replay.
+        x_view = x[3:20]
+        ref_view = torch.empty_like(x_view)
+        apply_moe_activation(MoEActivation.RELU2_NO_MUL, ref_view, x_view.clone())
+        mxfp8_e4m3_quant_dequant(ref_view, out=ref_view)
+        out_view = torch.empty_like(x_view)
+        experts.activation(MoEActivation.RELU2_NO_MUL, out_view, x_view)
+        torch.testing.assert_close(out_view, ref_view, rtol=0, atol=0, equal_nan=True)
+
+        captured_out = torch.empty_like(x)
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            experts.activation(MoEActivation.RELU2_NO_MUL, captured_out, x)
+        graph.replay()
+        torch.testing.assert_close(captured_out, out, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+def test_marlin_relu2_mxfp8_activation_emulation_fallbacks():
+    """Verify valid_token_counts, non-emulated, and gated activation fallbacks."""
+    from dataclasses import replace
+
+    from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+
+    k = 128
+    base_cfg = make_dummy_moe_config(
+        num_experts=2,
+        hidden_dim=k,
+        intermediate_size=k,
+        in_dtype=torch.bfloat16,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    qc = mxfp4_w4a16_moe_quant_config(w1_scale=None, w2_scale=None)
+    emulated = MarlinExperts(replace(base_cfg, qat_activation_key=kMxfp8Dynamic), qc)
+    plain = MarlinExperts(base_cfg, qc)
+
+    # Masked 3D path (valid_token_counts) must not overwrite padded output rows.
+    x_3d = torch.full((2, 4, k), 3.0, device="cuda", dtype=torch.bfloat16)
+    out_3d = torch.zeros_like(x_3d)
+    counts = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    emulated.activation(
+        MoEActivation.RELU2_NO_MUL, out_3d, x_3d, valid_token_counts=counts
+    )
+    assert (out_3d[0, 1:] == 0).all()
+    assert (out_3d[1, 2:] == 0).all()
+    assert (out_3d[0, :1] == 9.0).all()
+    assert (out_3d[1, :2] == 9.0).all()
+
+    # Non-emulated experts must skip MXFP8 rounding.
+    rng = torch.Generator(device="cuda").manual_seed(7)
+    x_2d = torch.randn((8, k), device="cuda", dtype=torch.bfloat16, generator=rng) + 1.5
+    out_plain = torch.empty_like(x_2d)
+    plain.activation(MoEActivation.RELU2_NO_MUL, out_plain, x_2d)
+    ref_plain = torch.empty_like(x_2d)
+    apply_moe_activation(MoEActivation.RELU2_NO_MUL, ref_plain, x_2d.clone())
+    torch.testing.assert_close(out_plain, ref_plain, rtol=0, atol=0)
+
+    # Gated activation with emulation enabled still matches unfused SiLU + MXFP8.
+    x_gated = torch.randn(
+        (8, 2 * k), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    out_silu = torch.empty((8, k), device="cuda", dtype=torch.bfloat16)
+    emulated.activation(MoEActivation.SILU, out_silu, x_gated)
+    ref_silu = torch.empty_like(out_silu)
+    apply_moe_activation(MoEActivation.SILU, ref_silu, x_gated.clone())
+    mxfp8_e4m3_quant_dequant(ref_silu, out=ref_silu)
+    torch.testing.assert_close(out_silu, ref_silu, rtol=0, atol=0)

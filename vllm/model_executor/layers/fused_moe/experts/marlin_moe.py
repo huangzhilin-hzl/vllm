@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_moe_intermediate_size,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
     mxfp8_e4m3_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -627,6 +628,22 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         input: torch.Tensor,
         **kwargs,
     ) -> None:
+        if (
+            self.emulate_mxfp8_activations
+            and activation == MoEActivation.RELU2_NO_MUL
+            and kwargs.get("valid_token_counts") is None
+            and current_platform.is_cuda_alike()
+            and input.is_cuda
+            and output.is_cuda
+            and input.ndim == 2
+            and output.shape == input.shape
+            and output.dtype == input.dtype
+            and input.is_contiguous()
+            and output.is_contiguous()
+            and input.shape[-1] % MXFP8_BLOCK_SIZE == 0
+        ):
+            mxfp8_e4m3_quant_dequant(input, out=output, relu2=True)
+            return
         super().activation(activation, output, input, **kwargs)
         if self.emulate_mxfp8_activations:
             mxfp8_e4m3_quant_dequant(output, out=output)
